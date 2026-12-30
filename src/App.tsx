@@ -9,6 +9,7 @@ import { ResultsTable } from './components/ResultsTable';
 import { HistoryView } from './components/HistoryView';
 import { StatsAndProfilesView } from './components/StatsAndProfilesView';
 import { evaluateBoard, summarizeEvaluations } from './utils/matcher';
+import { deduplicateRows } from './utils/ocrParser';
 import { createSampleBoard } from './utils/sampleData';
 import {
   deleteBoard,
@@ -69,8 +70,11 @@ export function App() {
 
   const evaluations = useMemo(() => evaluateBoard(rows), [rows]);
 
-  function handleExtractedRows(nextRows: MatchRow[], mode: 'replace' | 'append') {
-    setRows((prev) => (mode === 'replace' ? nextRows : [...prev, ...nextRows]));
+  function handleExtractedRows(nextRows: MatchRow[], mode: 'replace' | 'append', dedupe = false) {
+    setRows((prev) => {
+      const combined = mode === 'replace' ? nextRows : [...prev, ...nextRows];
+      return dedupe ? deduplicateRows(combined).unique : combined;
+    });
     setJustSaved(false);
   }
 

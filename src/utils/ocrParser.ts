@@ -201,7 +201,7 @@ function assignOddsTuple(numbers: number[]): {
  *   Single-line:  "14:00 FCA vs SGE 2.25 3.66 3.19 2.5 2.02 1.80"
  *   Two-line:     "14:00 FCA vs SGE"  followed by  "2.25 3.66 3.19 2.5 2.02 1.80"
  */
-export function parseOcrText(rawText: string): { rows: MatchRow[]; warnings: string[] } {
+export function parseOcrText(rawText: string, idPrefix = `ocr-${Date.now()}`): { rows: MatchRow[]; warnings: string[] } {
   const lines = rawText
     .split(/\r?\n/)
     .map((line) => line.replace(/[|¦]+/g, ' ').replace(/\s+/g, ' ').trim())
@@ -239,7 +239,7 @@ export function parseOcrText(rawText: string): { rows: MatchRow[]; warnings: str
       if (!home && !away && nums.length < 4) continue;
 
       rows.push({
-        id: `ocr-${Date.now()}-${rows.length}`,
+        id: `${idPrefix}-${rows.length}-${Math.random().toString(36).slice(2, 6)}`,
         time,
         home: home || 'HOME?',
         away: away || 'AWAY?',
@@ -271,7 +271,7 @@ export function parseOcrText(rawText: string): { rows: MatchRow[]; warnings: str
         const tuple = assignOddsTuple(nums);
 
         rows.push({
-          id: `ocr-${Date.now()}-${rows.length}`,
+          id: `${idPrefix}-${rows.length}-${Math.random().toString(36).slice(2, 6)}`,
           time,
           home: finalHome,
           away: finalAway,
@@ -308,51 +308,173 @@ export function parseOcrText(rawText: string): { rows: MatchRow[]; warnings: str
   return { rows, warnings };
 }
 
-/**
- * Runs browser-based Tesseract.js OCR on a screenshot file.
- */
-export async function runScreenshotOcr(
-  file: File,
-  options: PreprocessOptions,
-  onProgress?: (p: OcrProgress) => void
-): Promise<OcrResult> {
-  onProgress?.({ status: 'Preparing image…', progress: 0.05 });
-  const processedDataUrl = await preprocessImage(file, options);
+export interface BatchFileResult {
+  index: number;
+  file: File;
+  rows: MatchRow[];
+  rawText: string;
+  warnings: string[];
+  error?: string;
+}
 
-  onProgress?.({ status: 'Loading OCR engine…', progress: 0.15 });
+export interface BatchOcrCallbacks {
+  onOverallProgress?: (p: OcrProgress & { currentIndex: number; totalFiles: number }) => void;
+  onFileStart?: (index: number, file: File) => void;
+  onFileComplete?: (result: BatchFileResult) => void;
+}
+
+/**
+ * Generates a canonical signature for a match row to detect overlapping duplicate rows
+ * when users upload multiple screenshots from the same board.
+ */
+export function matchRowSignature(row: MatchRow): string {
+  const n = (v: number | null) => (v === null ? '' : v.toFixed(2));
+  return [
+    row.time.trim(),
+    row.home.trim().toUpperCase(),
+    row.away.trim().toUpperCase(),
+    n(row.homeOdds),
+    n(row.drawOdds),
+    n(row.awayOdds),
+    row.goalLine === null ? '' : row.goalLine.toFixed(1),
+    n(row.overOdds),
+    n(row.underOdds),
+  ].join('|');
+}
+
+export function deduplicateRows(rows: MatchRow[]): { unique: MatchRow[]; removedCount: number } {
+  const seen = new Set<string>();
+  const unique: MatchRow[] = [];
+  let removedCount = 0;
+
+  for (const row of rows) {
+    const sig = matchRowSignature(row);
+    // Do not deduplicate clearly incomplete placeholder rows
+    const isPlaceholder = row.home === 'HOME?' || row.away === 'AWAY?' || (!row.home.trim() && !row.away.trim());
+    if (!isPlaceholder && seen.has(sig)) {
+      removedCount += 1;
+      continue;
+    }
+    seen.add(sig);
+    unique.push(row);
+  }
+
+  return { unique, removedCount };
+}
+
+/**
+ * Runs browser-based Tesseract.js OCR across any number of screenshots sequentially,
+ * reusing a single worker instance for fast batch processing and low memory usage.
+ */
+export async function runBatchScreenshotOcr(
+  files: File[],
+  options: PreprocessOptions,
+  callbacks?: BatchOcrCallbacks
+): Promise<BatchFileResult[]> {
+  if (files.length === 0) return [];
+
+  const totalFiles = files.length;
+  let activeFileIdx = 0;
+
+  callbacks?.onOverallProgress?.({
+    status: 'Loading OCR engine…',
+    progress: 0.05,
+    currentIndex: 0,
+    totalFiles,
+  });
+
   const worker = await createWorker('eng', 1, {
     logger: (msg) => {
       if (msg.status === 'recognizing text') {
-        onProgress?.({
-          status: 'Reading odds table…',
-          progress: 0.25 + msg.progress * 0.7,
-        });
-      } else if (msg.status) {
-        onProgress?.({
-          status: msg.status.charAt(0).toUpperCase() + msg.status.slice(1),
-          progress: Math.min(0.25, msg.progress * 0.25),
+        const baseProgress = 0.08 + (activeFileIdx / totalFiles) * 0.9;
+        const fileSlice = (1 / totalFiles) * 0.9;
+        callbacks?.onOverallProgress?.({
+          status: `Image ${activeFileIdx + 1} of ${totalFiles} — Reading odds table…`,
+          progress: Math.min(0.99, baseProgress + msg.progress * fileSlice),
+          currentIndex: activeFileIdx,
+          totalFiles,
         });
       }
     },
   });
+
+  const results: BatchFileResult[] = [];
+  const batchStamp = Date.now();
 
   try {
     await worker.setParameters({
       tessedit_pageseg_mode: PSM.SINGLE_BLOCK,
       preserve_interword_spaces: '1',
     });
-    const { data } = await worker.recognize(processedDataUrl);
-    onProgress?.({ status: 'Parsing match rows…', progress: 0.97 });
-    const parsed = parseOcrText(data.text || '');
-    onProgress?.({ status: 'Done', progress: 1 });
-    return {
-      rows: parsed.rows,
-      rawText: data.text || '',
-      warnings: parsed.warnings,
-    };
+
+    for (let i = 0; i < totalFiles; i += 1) {
+      activeFileIdx = i;
+      const file = files[i];
+      callbacks?.onFileStart?.(i, file);
+      callbacks?.onOverallProgress?.({
+        status: `Image ${i + 1} of ${totalFiles} — Preparing…`,
+        progress: Math.min(0.99, 0.08 + (i / totalFiles) * 0.9),
+        currentIndex: i,
+        totalFiles,
+      });
+
+      try {
+        const processedDataUrl = await preprocessImage(file, options);
+        const { data } = await worker.recognize(processedDataUrl);
+        const rawText = data.text || '';
+        const parsed = parseOcrText(rawText, `ocr-${batchStamp}-${i}`);
+        const fileResult: BatchFileResult = {
+          index: i,
+          file,
+          rows: parsed.rows,
+          rawText,
+          warnings: parsed.warnings,
+        };
+        results.push(fileResult);
+        callbacks?.onFileComplete?.(fileResult);
+      } catch (err) {
+        const fileResult: BatchFileResult = {
+          index: i,
+          file,
+          rows: [],
+          rawText: '',
+          warnings: [],
+          error: err instanceof Error ? err.message : 'Failed to scan this image.',
+        };
+        results.push(fileResult);
+        callbacks?.onFileComplete?.(fileResult);
+      }
+    }
+
+    callbacks?.onOverallProgress?.({
+      status: `Done — scanned ${totalFiles} image${totalFiles > 1 ? 's' : ''}`,
+      progress: 1,
+      currentIndex: totalFiles - 1,
+      totalFiles,
+    });
+    return results;
   } finally {
     await worker.terminate();
   }
+}
+
+/**
+ * Runs browser-based Tesseract.js OCR on a single screenshot file.
+ */
+export async function runScreenshotOcr(
+  file: File,
+  options: PreprocessOptions,
+  onProgress?: (p: OcrProgress) => void
+): Promise<OcrResult> {
+  const [res] = await runBatchScreenshotOcr([file], options, {
+    onOverallProgress: (p) => onProgress?.({ status: p.status, progress: p.progress }),
+  });
+  if (res?.error) throw new Error(res.error);
+  return {
+    rows: res?.rows ?? [],
+    rawText: res?.rawText ?? '',
+    warnings: res?.warnings ?? [],
+  };
 }
 
 /**
