@@ -1,0 +1,1 @@
+if('serviceWorker' in navigator) {window.addEventListener('load', () => {navigator.serviceWorker.register('/sportybet-cs-analyzer/sw.js', { scope: '/sportybet-cs-analyzer/' })})}
