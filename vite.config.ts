@@ -3,8 +3,10 @@ import tailwindcss from '@tailwindcss/vite';
 import { defineConfig } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
+const basePath = process.env.VITE_BASE_PATH || '/';
+
 export default defineConfig({
-  base: '/sportybet-cs-analyzer/',
+  base: basePath,
   plugins: [
     react(),
     tailwindcss(),
@@ -20,8 +22,8 @@ export default defineConfig({
         background_color: '#0a0e13',
         display: 'standalone',
         orientation: 'portrait-primary',
-        start_url: '/sportybet-cs-analyzer/',
-        scope: '/sportybet-cs-analyzer/',
+        start_url: basePath,
+        scope: basePath,
         icons: [
           {
             src: 'pwa-192x192.png',
